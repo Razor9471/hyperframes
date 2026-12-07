@@ -309,34 +309,58 @@ const BATCHED_METHOD_SET = new Set<string>(BATCHED_METHODS);
 const CHAINED_METHODS = ["pause", "play", "seek"] as const;
 const ACCESSOR_METHODS = ["totalTime", "time", "duration", "paused", "timeScale"] as const;
 
+function defineForwardedProperty(
+  proxy: TimelineProxy,
+  real: GsapTimeline,
+  key: string,
+  desc: PropertyDescriptor,
+): void {
+  const isAccessor = desc.get !== undefined || desc.set !== undefined;
+  const proxyDesc: PropertyDescriptor = {
+    configurable: true,
+    enumerable: Boolean(desc.enumerable),
+  };
+  if (!isAccessor || desc.get !== undefined) {
+    proxyDesc.get = (): unknown => real[key];
+  }
+  if (isAccessor ? desc.set !== undefined : Boolean(desc.writable)) {
+    proxyDesc.set = (value: unknown): void => {
+      real[key] = value;
+    };
+  }
+  Object.defineProperty(proxy, key, proxyDesc);
+}
+
 /**
- * Walk the real timeline's prototype chain and generate forwarding stubs on
- * `proxy` for every public method not already present. Each stub flushes
- * pending operations, calls the real method, and returns `proxy` when the
- * real method returns `this` (for chaining). Private GSAP internals (keys
- * starting with `_`) and `then` are skipped — `then` makes GSAP timelines
- * thenable, which would cause `Promise.resolve(proxy)` / `await proxy` to
- * hang for paused timelines.
+ * Walk the real timeline's prototype chain and forward public members not
+ * already on `proxy`. Methods flush pending operations and preserve chaining;
+ * data and accessor properties (e.g. `vars`, `labels`, `data`, `parent`)
+ * delegate live via getters/setters without flushing. Private `_` keys and
+ * `then` are skipped so paused timeline proxies stay non-thenable.
  */
 // fallow-ignore-next-line complexity
-function forwardRemainingMethods(proxy: TimelineProxy, real: GsapTimeline): void {
+function forwardRemainingMembers(proxy: TimelineProxy, real: GsapTimeline): void {
   let obj: object | null = real as object;
-  while (obj !== null && obj !== Object.prototype) {
+  while (obj !== null && obj !== Object.prototype && obj !== Function.prototype) {
     for (const key of Object.getOwnPropertyNames(obj)) {
       if (key === "constructor" || key === "then" || key in proxy || BATCHED_METHOD_SET.has(key))
         continue;
       if (key.charAt(0) === "_") continue;
       const desc = Object.getOwnPropertyDescriptor(obj, key);
-      if (!desc || typeof desc.value !== "function") continue;
-      const fn = desc.value as (...a: unknown[]) => unknown;
-      (proxy as Record<string, unknown>)[key] = function (
-        this: unknown,
-        ...args: unknown[]
-      ): unknown {
-        flushPendingOperations();
-        const result = fn.call(real, ...args);
-        return result === real ? proxy : result;
-      };
+      if (!desc) continue;
+      if (typeof desc.value === "function") {
+        const fn = desc.value as (...a: unknown[]) => unknown;
+        (proxy as Record<string, unknown>)[key] = function (
+          this: unknown,
+          ...args: unknown[]
+        ): unknown {
+          flushPendingOperations();
+          const result = fn.call(real, ...args);
+          return result === real ? proxy : result;
+        };
+      } else {
+        defineForwardedProperty(proxy, real, key, desc);
+      }
     }
     obj = Object.getPrototypeOf(obj);
   }
@@ -390,7 +414,7 @@ function wrapTimeline(real: GsapTimeline): TimelineProxy {
     };
   }
 
-  forwardRemainingMethods(proxy, real);
+  forwardRemainingMembers(proxy, real);
 
   activeProxies.push(proxy);
   return proxy;
