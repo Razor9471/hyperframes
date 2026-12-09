@@ -119,6 +119,16 @@
       "optionalDependencies": {
         "sharp": "^0.35.5",
       },
+      "peerDependencies": {
+        "@hyperframes/aws-lambda": "workspace:*",
+        "@hyperframes/gcp-cloud-run": "workspace:*",
+        "puppeteer": "~25.13.0",
+      },
+      "optionalPeers": [
+        "@hyperframes/aws-lambda",
+        "@hyperframes/gcp-cloud-run",
+        "puppeteer",
+      ],
     },
     "packages/core": {
       "name": "@hyperframes/core",
@@ -316,6 +326,12 @@
         "typescript": "^5.7.2",
         "vitest": "^4.1.12",
       },
+      "peerDependencies": {
+        "@aws-sdk/client-s3": "^3.1146.0",
+      },
+      "optionalPeers": [
+        "@aws-sdk/client-s3",
+      ],
     },
     "packages/sdk": {
       "name": "@hyperframes/sdk",
