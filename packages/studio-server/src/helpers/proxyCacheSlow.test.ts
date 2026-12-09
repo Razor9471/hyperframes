@@ -39,15 +39,26 @@ const slow = vi.hoisted(() => ({
   blocking: [] as string[],
 }));
 
-/** What a slow or contended disk does to one blocking removal of `path`. */
-function slowUnlink(path: string, rmSync: typeof import("node:fs").rmSync): void {
-  if (path === slow.unremovable)
+/** Whether `path` is `target` or its `.evict-<uuid>-<basename>` staged copy in the same directory. */
+function matchesTarget(path: string, target: string | null): boolean {
+  if (!target) return false;
+  return (
+    path === target ||
+    (basename(path).startsWith(".evict-") && basename(path).endsWith(`-${basename(target)}`))
+  );
+}
+
+/** What a slow or contended disk does to one async removal of `path`. */
+async function slowUnlinkAsync(
+  path: string,
+  rmSync: typeof import("node:fs").rmSync,
+): Promise<void> {
+  if (matchesTarget(path, slow.unremovable))
     throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
-  if (path === slow.goneAtUnlink) rmSync(path, { force: true });
+  if (matchesTarget(path, slow.goneAtUnlink)) rmSync(path, { force: true });
   if (!slow.unlinkMs) return;
   if (slow.unlinks++ === 0) setTimeout(() => (slow.firedAt = slow.unlinks), 0);
-  const until = Date.now() + slow.unlinkMs;
-  while (Date.now() < until);
+  await new Promise((resolve) => setTimeout(resolve, slow.unlinkMs));
 }
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -68,7 +79,6 @@ vi.mock("node:fs", async (importOriginal) => {
         slow.blocking.push(`${name} ${path}`);
         if (name === "statSync" && path === slow.afterLastLook?.path)
           slow.afterLastLook.looked = true;
-        if (name === "unlinkSync") slowUnlink(path, actual.rmSync);
         return (actual[name] as (...a: unknown[]) => unknown)(...args);
       },
     ]),
@@ -100,7 +110,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     if (String(args[0]) === slow.afterLastLook?.folder) firePause();
     return found;
   }) as typeof actual.lstat;
-  const fake = { readdir, stat, lstat };
+  const unlink = (async (...args: Parameters<typeof actual.unlink>) => {
+    await slowUnlinkAsync(String(args[0]), (await import("node:fs")).rmSync);
+    return actual.unlink(...args);
+  }) as typeof actual.unlink;
+  const fake = { readdir, stat, lstat, unlink };
   return { ...actual, ...fake, default: { ...actual, ...fake } };
 });
 
@@ -255,7 +269,7 @@ describe("cleanupProxyCache on a slow disk", () => {
   });
 
   // fails without the fix: the copy-lock check and the link check read the disk with blocking calls.
-  it("walks the folder and reads its locks with no blocking call; only each removal's last check is synchronous", async () => {
+  it("walks the folder, reads its locks, and removes files with no blocking call", async () => {
     const { cache } = cacheWithOldProxy();
     const staged = oldFile(
       cache,
@@ -272,11 +286,7 @@ describe("cleanupProxyCache on a slow disk", () => {
     });
 
     expect(swept.removed).toContain(staged);
-    const away = slow.blocking.filter(
-      (call) =>
-        call !== `lstatSync ${cache}` && !swept.removed.some((path) => call.endsWith(` ${path}`)),
-    );
-    expect(away).toEqual([]);
+    expect(slow.blocking).toEqual([]);
   });
 
   // fails without the fix: every sweep read every lock marker, and a folder among them failed it.
@@ -418,5 +428,39 @@ describe("cleanupProxyCache on a slow disk", () => {
     const checkedFile = look.fired ? join(`${cache}-checked`, basename(old)) : old;
     expect(existsSync(othersFile)).toBe(true);
     expect(existsSync(checkedFile)).toBe(look.fired);
+  });
+
+  it("does not block a 20 ms timer while a slow removal takes 250 ms", async () => {
+    const { cache, old } = cacheWithOldProxy();
+    slow.unlinkMs = 250;
+
+    let timerElapsedMs = -1;
+    const startedAt = Date.now();
+    const timer = new Promise<void>((resolve) =>
+      setTimeout(() => {
+        timerElapsedMs = Date.now() - startedAt;
+        resolve();
+      }, 20),
+    );
+
+    const swept = await Promise.all([cleanupProxyCache(cache, idleSweep), timer]);
+
+    expect(swept[0].removed).toEqual([old]);
+    expect(timerElapsedMs).toBeGreaterThanOrEqual(0);
+    expect(timerElapsedMs).toBeLessThan(150);
+  });
+
+  it("stops quietly when the cache folder is renamed while copy locks are read", async () => {
+    const { cache, old } = cacheWithOldProxy();
+    const release = holdLockRead(cache);
+
+    const sweep = cleanupProxyCache(cache, idleSweep);
+    await vi.waitFor(() => expect(slow.holdLocks?.reached).toBe(true));
+    renameSync(cache, `${cache}-renamed`);
+    release();
+
+    const swept = await sweep;
+    expect(swept.removed).toEqual([]);
+    expect(existsSync(join(`${cache}-renamed`, basename(old)))).toBe(true);
   });
 });

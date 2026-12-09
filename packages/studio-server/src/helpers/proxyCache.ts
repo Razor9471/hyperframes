@@ -1,5 +1,6 @@
-import { lstat, readdir, stat } from "node:fs/promises";
-import { lstatSync, statSync, unlinkSync, type Stats } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { link, lstat, readdir, rename, stat, unlink } from "node:fs/promises";
+import { type Stats } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { PROXY_STILL_EXTENSION, PROXY_VARIANT_CONFIG } from "./mediaCodecMap.js";
 import { copyLockOwners, processIsAlive } from "./proxyLock.js";
@@ -166,29 +167,68 @@ const isFree = (entry: CacheEntry, ownership: Ownership): boolean =>
 type Outcome = "removed" | "kept" | "gone" | "moved";
 type Folder = { path: string; dev: number; ino: number };
 
-const isSameFolder = ({ path, dev, ino }: Folder): boolean => {
-  const now = lstatSync(path, { throwIfNoEntry: false });
+const isSameFolder = async ({ path, dev, ino }: Folder): Promise<boolean> => {
+  const now = await lstat(path).catch(missingAsUndefined);
   return !!now?.isDirectory() && now.dev === dev && now.ino === ino;
 };
 
-/** The last checks and the removal run as one synchronous step, so nothing can change between them. */
-function removeIfStillFree(
+async function restoreWithoutOverwrite(stagedPath: string, targetPath: string): Promise<void> {
+  try {
+    await link(stagedPath, targetPath);
+    await unlink(stagedPath).catch(missingAsUndefined);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      await unlink(stagedPath).catch(missingAsUndefined);
+      return;
+    }
+    throw error;
+  }
+}
+
+/** Rename to a unique name inside the checked folder, verify, then unlink or restore without overwriting. */
+async function removeIfStillFree(
   entry: CacheEntry,
   ownership: Ownership,
   { dryRun, folder }: Pick<EvictOptions, "dryRun" | "folder">,
-): Outcome {
+): Promise<Outcome> {
   if (!isFree(entry, ownership)) return "kept";
-  if (!isSameFolder(folder)) return "moved";
-  const now = statSync(entry.path, { throwIfNoEntry: false });
-  if (!now) return "gone";
-  if (!sameFile(now, entry) || !isFree(entry, ownership)) return "kept";
-  if (dryRun) return "removed";
-  try {
-    unlinkSync(entry.path);
+  if (!(await isSameFolder(folder))) return "moved";
+  if (dryRun) {
+    const now = await stat(entry.path).catch(missingAsUndefined);
+    if (!now) return "gone";
+    if (!sameFile(now, entry) || !isFree(entry, ownership)) return "kept";
     return "removed";
+  }
+
+  const stagedPath = join(folder.path, `.evict-${randomUUID()}-${entry.name}`);
+  try {
+    await rename(entry.path, stagedPath);
   } catch (error) {
     missingAsUndefined(error);
-    return "gone";
+    return (await isSameFolder(folder)) ? "gone" : "moved";
+  }
+
+  const [folderMatches, now] = await Promise.all([
+    isSameFolder(folder),
+    stat(stagedPath).catch(missingAsUndefined),
+  ]);
+  if (!now) return folderMatches ? "gone" : "moved";
+  if (!folderMatches || !sameFile(now, entry) || !isFree(entry, ownership)) {
+    await restoreWithoutOverwrite(stagedPath, entry.path);
+    return folderMatches ? "kept" : "moved";
+  }
+
+  try {
+    await unlink(stagedPath);
+    return "removed";
+  } catch (error) {
+    try {
+      missingAsUndefined(error);
+      return "gone";
+    } catch (rethrow) {
+      await restoreWithoutOverwrite(stagedPath, entry.path).catch(() => {});
+      throw rethrow;
+    }
   }
 }
 
@@ -203,7 +243,7 @@ async function evictCacheEntries(
   let moved = false;
   const remove = async (entry: CacheEntry, countsTowardBudget: boolean): Promise<void> => {
     await new Promise((turn) => setImmediate(turn));
-    const outcome = moved ? "moved" : removeIfStillFree(entry, ownership, removal);
+    const outcome = moved ? "moved" : await removeIfStillFree(entry, ownership, removal);
     moved = outcome === "moved";
     if (outcome === "removed") removed.push(entry.path);
     if ((outcome === "removed" || outcome === "gone") && countsTowardBudget)
@@ -234,9 +274,10 @@ interface EvictOptions {
 
 /**
  * Opportunistically bounds a project's transparent-proxy cache, at most one
- * sweep at a time. The folder is read asynchronously; files go one per turn, each
- * checked and removed in one synchronous step, and never once `protectedPaths` holds them.
- * Errors reject so callers can warn without failing a preview.
+ * sweep at a time. The folder is read and swept asynchronously; each candidate
+ * is renamed to a unique staged name before verifying and unlinking it, and
+ * never removed once `protectedPaths` holds it. Errors reject so callers can
+ * warn without failing a preview.
  */
 export async function cleanupProxyCache(
   cacheDir: string,
@@ -256,16 +297,23 @@ export async function cleanupProxyCache(
     }
     const staleTempMs = options.staleTempMs ?? defaults.staleTempMs;
     const folder = { path: cacheDir, dev: found.dev, ino: found.ino };
-    const files = await readCacheFiles(cacheDir).catch((error: unknown) => {
-      if (isSameFolder(folder)) throw error;
+    const files = await readCacheFiles(cacheDir).catch(async (error: unknown) => {
+      if (await isSameFolder(folder)) throw error;
       return null;
     });
     if (!files) return { removed: [], bytesBefore: 0, bytesAfter: 0, skipped: false };
+    let lockOwners: ReadonlySet<number> = new Set<number>();
+    if (files.some((file) => isAgedStagedInput(file, now, staleTempMs))) {
+      const owners = await copyLockOwners(cacheDir).catch(async (error: unknown) => {
+        if (await isSameFolder(folder)) throw error;
+        return null;
+      });
+      if (!owners) return { removed: [], bytesBefore: 0, bytesAfter: 0, skipped: false };
+      lockOwners = owners;
+    }
     const ownership: Ownership = {
       protectedPaths: options.protectedPaths ?? new Set<string>(),
-      lockOwners: files.some((file) => isAgedStagedInput(file, now, staleTempMs))
-        ? await copyLockOwners(cacheDir)
-        : new Set<number>(),
+      lockOwners,
       now: now,
       staleTempMs,
     };
