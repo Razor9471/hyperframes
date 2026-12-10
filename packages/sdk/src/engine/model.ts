@@ -488,7 +488,12 @@ export function getStyleSheet(document: Document): string {
   return findStyleElement(document)?.textContent ?? "";
 }
 
-export function setStyleSheet(document: Document, css: string): void {
+export function setStyleSheet(document: Document, css: string, styleElementIndex = 0): void {
+  if (styleElementIndex > 0) {
+    const nth = document.querySelectorAll("style")[styleElementIndex];
+    if (nth) nth.textContent = css;
+    return;
+  }
   const existing = findStyleElement(document);
   if (!css) {
     existing?.remove();
@@ -542,6 +547,12 @@ export interface GsapScriptSlot {
   write(next: string): void;
 }
 
+const scopePath = (scope: Element | null) =>
+  gsapScriptPath(scope ? (scope.getAttribute("data-hf-id") ?? "") : null);
+
+export const gsapScriptPathOf = (document: Document, script: Element) =>
+  scopePath(compositionScopeOf(document, script));
+
 function slotFor(document: Document, scope: Element | null): GsapScriptSlot {
   const scripts = findScriptElementsDeep(document).filter(
     (s) => compositionScopeOf(document, s) === scope,
@@ -553,7 +564,7 @@ function slotFor(document: Document, scope: Element | null): GsapScriptSlot {
   return {
     element,
     text: element ? (element.textContent ?? "") : null,
-    path: gsapScriptPath(scope ? (scope.getAttribute("data-hf-id") ?? "") : null),
+    path: scopePath(scope),
     write(next) {
       if (!next) return element?.remove();
       const target = element ?? document.createElement("script");

@@ -38,6 +38,7 @@ import {
   getSiblingIndex,
   gsapScriptFor,
   gsapScriptWhere,
+  gsapScriptPathOf,
   querySelectorAllDeep,
   type GsapScriptSlot,
   getStyleSheet,
@@ -63,6 +64,7 @@ import {
 import { upsertCssRule } from "./cssWriter.js";
 import { mintHfId, EXCLUDED_TAGS, isNonContentElement } from "@hyperframes/core/hf-ids";
 import { EDIT_BASE_X_ATTR, EDIT_BASE_Y_ATTR } from "@hyperframes/core/runtime/position-edits";
+import { applySplit, planSplit, type SplitPlan } from "@hyperframes/core/clip-split";
 import { readClipTiming, writeClipTiming } from "@hyperframes/core/composition-contract";
 import {
   extractGsapLabels,
@@ -83,6 +85,7 @@ import {
   materializeKeyframesFromScript,
   splitIntoPropertyGroupsFromScript,
   splitAnimationsInScript,
+  syncPositionHoldsBeforeKeyframes,
   updateKeyframeInScript,
   addLabelToScript,
   removeLabelFromScript,
@@ -416,6 +419,25 @@ function partnerDuration(
   return (edit.start ?? grabbedStart) + edit.duration - partnerStart;
 }
 
+/** The ops that add, remove, split or reorder elements; undefined for any other op. */
+function applyElementOp(
+  parsed: ParsedDocument,
+  op: EditOp,
+  externalRefs?: HoldsCompositionRootOptions,
+): MutationResult | undefined {
+  switch (op.type) {
+    case "removeElement":
+      return handleRemoveElement(parsed, targets(op.target), externalRefs);
+    case "addElement":
+      return handleAddElement(parsed, op.parent, op.index, op.html);
+    case "splitElement":
+      return handleSplitElement(parsed, op.target, op.at);
+    case "reorderElements":
+      return handleReorderElements(parsed, op.entries);
+  }
+  return undefined;
+}
+
 export function applyOp(
   parsed: ParsedDocument,
   op: EditOp,
@@ -423,6 +445,8 @@ export function applyOp(
 ): MutationResult {
   const gsap = applyGsapOp(parsed, op);
   if (gsap !== undefined) return gsap;
+  const element = applyElementOp(parsed, op, externalRefs);
+  if (element !== undefined) return element;
   switch (op.type) {
     case "setStyle":
       return handleSetStyle(parsed, targets(op.target), op.styles);
@@ -436,12 +460,6 @@ export function applyOp(
       return handleSetHold(parsed, targets(op.target), op.hold);
     case "moveElement":
       return handleMoveElement(parsed, targets(op.target), op.x, op.y);
-    case "removeElement":
-      return handleRemoveElement(parsed, targets(op.target), externalRefs);
-    case "addElement":
-      return handleAddElement(parsed, op.parent, op.index, op.html);
-    case "reorderElements":
-      return handleReorderElements(parsed, op.entries);
     case "setCompositionMetadata":
       return handleSetCompositionMetadata(parsed, op);
     case "setVariableValue":
@@ -597,6 +615,83 @@ function handleSetAttribute(
   return result;
 }
 
+/** Writes an element's timing attributes and their patches; its GSAP tweens are left as they are. */
+function writeTimingAttributes(
+  id: HfId,
+  el: Element,
+  timing: { start?: number; duration?: number; trackIndex?: number },
+): MutationResult {
+  const result: MutationResult = { forward: [], inverse: [] };
+  const beforeAttributes = {
+    start: el.getAttribute("data-start"),
+    duration: el.getAttribute("data-duration"),
+    end: el.getAttribute("data-end"),
+    trackIndex: el.getAttribute("data-track-index"),
+    layer: el.getAttribute("data-layer"),
+  };
+  writeClipTiming(el, timing);
+  const afterAttributes = {
+    start: el.getAttribute("data-start"),
+    duration: el.getAttribute("data-duration"),
+    end: el.getAttribute("data-end"),
+    trackIndex: el.getAttribute("data-track-index"),
+    layer: el.getAttribute("data-layer"),
+  };
+
+  const recordAttributeChange = (
+    path: string,
+    before: string | null,
+    after: string | null,
+    numeric: boolean,
+  ) => {
+    if (before === after) return;
+    const toPatchValue = (value: string): string | number => {
+      if (!numeric) return value;
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : value;
+    };
+    if (after === null) {
+      if (before === null) return;
+      const patch = scalarDelete(path, toPatchValue(before));
+      result.forward.push(patch.forward);
+      result.inverse.push(patch.inverse);
+      return;
+    }
+    const oldValue = before === null ? null : toPatchValue(before);
+    const newValue = toPatchValue(after);
+    const patch = scalarChange(path, oldValue, newValue);
+    result.forward.push(patch.forward);
+    result.inverse.push(patch.inverse);
+  };
+
+  recordAttributeChange(
+    timingPath(id, "start"),
+    beforeAttributes.start,
+    afterAttributes.start,
+    true,
+  );
+  recordAttributeChange(
+    timingPath(id, "duration"),
+    beforeAttributes.duration,
+    afterAttributes.duration,
+    true,
+  );
+  recordAttributeChange(timingPath(id, "end"), beforeAttributes.end, afterAttributes.end, true);
+  recordAttributeChange(
+    timingPath(id, "trackIndex"),
+    beforeAttributes.trackIndex,
+    afterAttributes.trackIndex,
+    true,
+  );
+  recordAttributeChange(
+    attrPath(id, "data-layer"),
+    beforeAttributes.layer,
+    afterAttributes.layer,
+    false,
+  );
+  return result;
+}
+
 // fallow-ignore-next-line complexity
 function handleSetTiming(
   parsed: ParsedDocument,
@@ -613,13 +708,6 @@ function handleSetTiming(
     const edit = scripts.of(el);
     const clipRoot = edit?.slot.element ? clipQueryRoot(edit.slot.element) : parsed.document;
 
-    const beforeAttributes = {
-      start: el.getAttribute("data-start"),
-      duration: el.getAttribute("data-duration"),
-      end: el.getAttribute("data-end"),
-      trackIndex: el.getAttribute("data-track-index"),
-      layer: el.getAttribute("data-layer"),
-    };
     const oldTiming = readClipTiming(el);
     const oldStart = oldTiming.start;
     const oldDuration = oldTiming.duration;
@@ -627,66 +715,9 @@ function handleSetTiming(
     const newStart = timing.start ?? oldStart;
     const newDuration = timing.duration ?? oldDuration;
 
-    writeClipTiming(el, timing);
-    const afterAttributes = {
-      start: el.getAttribute("data-start"),
-      duration: el.getAttribute("data-duration"),
-      end: el.getAttribute("data-end"),
-      trackIndex: el.getAttribute("data-track-index"),
-      layer: el.getAttribute("data-layer"),
-    };
-
-    const recordAttributeChange = (
-      path: string,
-      before: string | null,
-      after: string | null,
-      numeric: boolean,
-    ) => {
-      if (before === after) return;
-      const toPatchValue = (value: string): string | number => {
-        if (!numeric) return value;
-        const parsed = Number(value);
-        return Number.isFinite(parsed) ? parsed : value;
-      };
-      if (after === null) {
-        if (before === null) return;
-        const patch = scalarDelete(path, toPatchValue(before));
-        result.forward.push(patch.forward);
-        result.inverse.push(patch.inverse);
-        return;
-      }
-      const oldValue = before === null ? null : toPatchValue(before);
-      const newValue = toPatchValue(after);
-      const patch = scalarChange(path, oldValue, newValue);
-      result.forward.push(patch.forward);
-      result.inverse.push(patch.inverse);
-    };
-
-    recordAttributeChange(
-      timingPath(id, "start"),
-      beforeAttributes.start,
-      afterAttributes.start,
-      true,
-    );
-    recordAttributeChange(
-      timingPath(id, "duration"),
-      beforeAttributes.duration,
-      afterAttributes.duration,
-      true,
-    );
-    recordAttributeChange(timingPath(id, "end"), beforeAttributes.end, afterAttributes.end, true);
-    recordAttributeChange(
-      timingPath(id, "trackIndex"),
-      beforeAttributes.trackIndex,
-      afterAttributes.trackIndex,
-      true,
-    );
-    recordAttributeChange(
-      attrPath(id, "data-layer"),
-      beforeAttributes.layer,
-      afterAttributes.layer,
-      false,
-    );
+    const attributes = writeTimingAttributes(id, el, timing);
+    result.forward.push(...attributes.forward);
+    result.inverse.push(...attributes.inverse);
 
     // Sync GSAP tween positions: the GSAP script is the source of truth at play time —
     // the timeline rebuilds from it on every seek. Without this, DOM attribute edits
@@ -925,6 +956,97 @@ function handleAddElement(
     inverse: [patchRemove(path)],
     meta: { newId },
   };
+}
+
+/** Why `el` is never split by itself: a linked clip's partners would stay whole. */
+const isLinked = (node: Element) => Boolean(node.getAttribute(MEDIA_LINK_ATTR));
+
+function linkedRefusal(id: HfId, el: Element): string | null {
+  if (isLinked(el)) return `"${id}" is linked to other clips; unlink it before splitting it alone.`;
+  // A composition scopes its children's links, so each half keeps its own group; any other wrapper's halves share one.
+  const holdsLinked = Array.from(el.querySelectorAll(`[${MEDIA_LINK_ATTR}]`)).some(isLinked);
+  return holdsLinked && !el.hasAttribute("data-composition-id")
+    ? `"${id}" holds linked clips; unlink them before splitting it.`
+    : null;
+}
+
+/** The cut core's split would make, or why there is none. */
+function planElementSplit(document: Document, id: HfId, at: number): SplitPlan | string {
+  const el = resolveEditable(document, id);
+  if (!el?.parentElement) return `Element not found: "${id}".`;
+  const refusal = linkedRefusal(id, el);
+  if (refusal) return refusal;
+  const plan = planSplit(el, at);
+  if (!("refusal" in plan)) return plan;
+  const { start, duration } = readClipTiming(el);
+  return {
+    "reference-without-range": `"${id}" starts relative to another element; give it a start in seconds to split it.`,
+    "no-duration": `"${id}" has no timing to split.`,
+    "outside-clip": `${at} s is not inside "${id}" (${start} s to ${(start ?? 0) + (duration ?? 0)} s).`,
+  }[plan.refusal];
+}
+
+const attributesOf = (el: Element) => new Map(Array.from(el.attributes, (a) => [a.name, a.value]));
+
+/** Attribute patches for what changed on `el` since `before`. */
+function attributeChanges(el: Element, before: Map<string, string>): MutationResult {
+  const id = el.getAttribute("data-hf-id");
+  const result: MutationResult = { forward: [], inverse: [] };
+  if (!id) return result;
+  for (const name of new Set([...before.keys(), ...Array.from(el.attributes, (a) => a.name)])) {
+    const was = before.get(name);
+    const now = el.getAttribute(name);
+    if (was === now || (was === undefined && now === null)) continue;
+    const path = attrPath(id, name);
+    if (now === null) {
+      result.forward.push(patchRemove(path));
+      result.inverse.push(patchAdd(path, was));
+    } else {
+      const change = scalarChange(path, was, now);
+      result.forward.push(change.forward);
+      result.inverse.push(change.inverse);
+    }
+  }
+  return result;
+}
+
+/** Core's split, recorded as patches: the left half's attributes, the copy, and each rewritten style and script. */
+function handleSplitElement(parsed: ParsedDocument, id: HfId, at: number): MutationResult {
+  const plan = planElementSplit(parsed.document, id, at);
+  if (typeof plan === "string") return EMPTY;
+  const touched = [...new Set([plan.el, plan.timed])].map((node) => ({
+    node,
+    before: attributesOf(node),
+  }));
+  const done = applySplit(parsed.document, plan);
+  let result = touched.reduce(
+    (sum, { node, before }) => concatResults(sum, attributeChanges(node, before)),
+    EMPTY as MutationResult,
+  );
+  const copyId = done.rightHalf.getAttribute("data-hf-id")!;
+  const parent = done.rightHalf.parentElement!;
+  result = concatResults(result, {
+    forward: [
+      patchAdd(elementPath(copyId), {
+        html: done.rightHalf.outerHTML,
+        parentId: scopedIdForElement(parent),
+        siblingIndex: Array.from(parent.children).indexOf(done.rightHalf),
+      }),
+    ],
+    inverse: [patchRemove(elementPath(copyId))],
+  });
+  const styles = Array.from(parsed.document.querySelectorAll("style"));
+  for (const { element, before } of done.rewritten) {
+    const path =
+      element.tagName.toLowerCase() === "style"
+        ? styleSheetPath(styles.indexOf(element as HTMLStyleElement))
+        : gsapScriptPathOf(parsed.document, element);
+    result = concatResults(result, {
+      forward: [{ op: "replace", path, value: element.textContent ?? "" }],
+      inverse: [{ op: "replace", path, value: before }],
+    });
+  }
+  return { ...result, meta: { newId: copyId } };
 }
 
 function handleReorderElements(
@@ -1605,7 +1727,8 @@ function handleSplitAnimations(
     elementDuration: op.elementDuration,
   });
   if (newScript === script) return EMPTY;
-  return writeScript(slot, script, newScript);
+  // As Studio's split route does: a keyframed move handed to the copy needs its own hold before it starts.
+  return writeScript(slot, script, syncPositionHoldsBeforeKeyframes(newScript, script));
 }
 
 function handleArcPathScript(
@@ -1874,6 +1997,10 @@ export function validateOp(
           ? planLinkedTiming(parsed, ids, op).refusal
           : null;
       return refusal ? canErr("E_LINKED_PARTNER_CROSSED", refusal) : CAN_OK;
+    }
+    case "splitElement": {
+      const plan = planElementSplit(parsed.document, op.target, op.at);
+      return typeof plan === "string" ? canErr("E_INVALID_ARGS", plan) : CAN_OK;
     }
     case "addElement": {
       if (op.parent !== null && resolveScoped(parsed.document, op.parent) === null)

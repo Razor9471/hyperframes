@@ -57,6 +57,7 @@ interface ParsedPath {
   prop?: string;
   field?: string;
   scriptHost?: string | null;
+  styleIndex?: number;
 }
 
 // fallow-ignore-next-line complexity
@@ -96,7 +97,9 @@ function parsePath(path: string): ParsedPath | null {
   if (path === "/script/gsap") return { type: "script", scriptHost: null };
   const scriptM = /^\/script\/gsap\/(.+)$/.exec(path);
   if (scriptM) return { type: "script", scriptHost: scriptM[1]! };
-  if (path === "/style/css") return { type: "stylesheet" };
+  if (path === "/style/css") return { type: "stylesheet", styleIndex: 0 };
+  const sheetM = /^\/style\/css\/(\d+)$/.exec(path);
+  if (sheetM) return { type: "stylesheet", styleIndex: Number(sheetM[1]) };
 
   return null;
 }
@@ -373,11 +376,11 @@ function applyOne(
     }
 
     case "stylesheet": {
-      if (patch.op === "remove") {
-        setStyleSheet(parsed.document, "");
-      } else {
-        setStyleSheet(parsed.document, String(patch.value ?? ""));
-      }
+      setStyleSheet(
+        parsed.document,
+        patch.op === "remove" ? "" : String(patch.value ?? ""),
+        p.styleIndex ?? 0,
+      );
       break;
     }
 
