@@ -2244,6 +2244,288 @@ describe("preview quality: lighter copies of heavy files", () => {
       expect([a.getAttribute("src"), b.getAttribute("src")]).toEqual(["/a.mp4", null]);
     });
 
+    // fails without the fix: a clip with sound that came on screen while another played its own file had no src
+    // until its copy was made, so it played silent (a 4K clip arriving at 7 s stayed silent to the film's end).
+    it("a held clip with sound plays its sound from its own file while another plays its picture, until its copy lands", async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+      const { a, b, decideFileTurn, followHeldSound, soundStandInOf, made } =
+        await twoHeldOnScreen();
+      const tick = (el: HTMLVideoElement) => {
+        decideFileTurn(el, true);
+        followHeldSound(el);
+      };
+      tick(a);
+      // The runtime plays and seeks a held clip as it would its file: those reads are what its sound follows.
+      let time = 3;
+      for (const el of [a, b])
+        Object.defineProperty(el, "paused", { configurable: true, get: () => false });
+      Object.defineProperty(b, "currentTime", {
+        configurable: true,
+        get: () => time,
+        set: (to: number) => (time = to),
+      });
+
+      tick(b);
+
+      const sound = soundStandInOf(b)!;
+      expect(b.hasAttribute("src")).toBe(false);
+      expect(soundStandInOf(a)).toBeUndefined();
+      expect([sound.tagName, new URL(sound.src).pathname]).toEqual(["AUDIO", "/b.mp4"]);
+      expect(sound.currentTime).toBeCloseTo(3, 3);
+      expect(vi.mocked(HTMLMediaElement.prototype.play).mock.contexts).toContain(sound);
+
+      made();
+      await vi.advanceTimersByTimeAsync(2_000);
+      tick(b);
+      expect(soundStandInOf(b)).toBeUndefined();
+    });
+
+    // A multi-GB original's copy can take minutes, and can fail: the sound plays the whole wait, and a failed copy
+    // hands the clip its own file, which then carries the sound.
+    it("keeps a big clip's sound through a long copy, and lets it go when a failed copy gives the file back", async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+      const { a, b, decideFileTurn, followHeldSound, soundStandInOf, fail } = await twoHeldOnScreen(
+        {
+          ...HEAVY,
+          width: 7680,
+          height: 4320,
+          bitrate: 400_000_000,
+        },
+      );
+      Object.defineProperty(b, "paused", { configurable: true, get: () => false });
+      const tick = () => {
+        for (const el of [a, b]) {
+          decideFileTurn(el, true);
+          followHeldSound(el);
+        }
+      };
+      tick();
+      const sound = soundStandInOf(b);
+      expect(sound?.tagName).toBe("AUDIO");
+
+      for (let minute = 0; minute < 5; minute++) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        tick();
+      }
+      expect([b.hasAttribute("src"), soundStandInOf(b)]).toEqual([false, sound]);
+
+      fail();
+      await vi.advanceTimersByTimeAsync(10_000);
+      tick();
+      expect([b.getAttribute("src"), soundStandInOf(b)]).toEqual(["/b.mp4", undefined]);
+    });
+
+    // fails without the fix: the sound copied the rate the sync steers a held clip with (it never moves, so it is
+    // pushed up to 1.25x) and was pulled back to the clip's frozen time at each catch-up seek.
+    it("plays a held clip's sound at the clip's own rate, on the playhead, through the media sync", async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+      const { a, b, decideFileTurn, followHeldSound, soundStandInOf } = await twoHeldOnScreen();
+      const { syncRuntimeMedia } = await import("./media");
+      decideFileTurn(a, true);
+      // A held clip has no src: played, it reads as playing, and its time moves only when the sync seeks it.
+      let time = 2;
+      Object.defineProperty(b, "paused", { configurable: true, get: () => false });
+      Object.defineProperty(b, "currentTime", {
+        configurable: true,
+        get: () => time,
+        set: (to: number) => (time = to),
+      });
+      const clip = {
+        el: b,
+        start: 0,
+        mediaStart: 0,
+        duration: 10,
+        end: 10,
+        volume: null,
+        playbackRate: 1,
+      };
+      const rates = new Set<number>();
+      let pulledBack = 0;
+      let heard = -1;
+      for (let tick = 0; tick <= 180; tick++) {
+        const playhead = 2 + tick / 30;
+        syncRuntimeMedia({ clips: [clip], timeSeconds: playhead, playing: true, playbackRate: 1 });
+        decideFileTurn(b, true);
+        followHeldSound(b);
+        const sound = soundStandInOf(b)!;
+        rates.add(sound.playbackRate);
+        if (heard >= 0 && sound.currentTime < heard) pulledBack++;
+        // The sound plays on between ticks at its own rate.
+        sound.currentTime += sound.playbackRate / 30;
+        heard = sound.currentTime;
+      }
+      expect([[...rates], pulledBack]).toEqual([[1], 0]);
+      expect(heard).toBeCloseTo(8, 0);
+    });
+
+    // fails without the fix: the pass skips a hidden clip before it reaches its sound, so the sound played on.
+    it("ends a held clip's sound when the clip is hidden", async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+      const { a, b, soundStandInOf } = await twoHeldOnScreen();
+      const root = document.createElement("div");
+      Object.assign(root.dataset, { compositionId: "main", root: "true", duration: "10" });
+      for (const el of [a, b])
+        Object.assign(el.dataset, { start: "0", duration: "10", mediaStart: "0" });
+      document.body.append(root);
+      root.append(a, b);
+      window.__timelines = { main: createMockTimeline(10) };
+      const { initSandboxRuntimeModular } = await import("./init");
+      initSandboxRuntimeModular();
+      Object.defineProperty(b, "paused", { configurable: true, get: () => false });
+      window.__player!.seek(1);
+      const sound = soundStandInOf(b)!;
+
+      b.setAttribute("data-hidden", "");
+      window.__player!.pause();
+      window.__player!.seek(7);
+
+      expect([soundStandInOf(b), sound.hasAttribute("src")]).toEqual([undefined, false]);
+      expect(pause.mock.contexts).toContain(sound);
+    });
+
+    // fails without the fix: the silent-clip count took a held clip playing its sound from its file for a silent one.
+    it("does not count a held clip as silent while its sound plays", async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      const { a, b, soundStandInOf } = await twoHeldOnScreen({ ...HEAVY, hasAudio: true });
+      const root = document.createElement("div");
+      Object.assign(root.dataset, { compositionId: "main", root: "true", duration: "10" });
+      for (const el of [a, b])
+        Object.assign(el.dataset, { start: "0", duration: "10", mediaStart: "0" });
+      document.body.append(root);
+      root.append(a, b);
+      window.__timelines = { main: createMockTimeline(10) };
+      const { initSandboxRuntimeModular } = await import("./init");
+      const { previewTrouble, resetPreviewTrouble } = await import("./previewTrouble");
+      initSandboxRuntimeModular();
+      for (const el of [a, b])
+        Object.defineProperty(el, "paused", { configurable: true, get: () => false });
+      window.__player!.seek(1);
+      expect(soundStandInOf(b)?.tagName).toBe("AUDIO");
+      for (const el of [a, b]) {
+        const sound = soundStandInOf(el);
+        if (sound) Object.defineProperty(sound, "paused", { configurable: true, get: () => false });
+      }
+      resetPreviewTrouble();
+
+      window.__player!.play();
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      expect(previewTrouble().silentClips).toBe(0);
+    });
+
+    // A clip routed through Web Audio keeps its element at full level and takes its data-volume downstream.
+    it("plays a routed held clip's sound at its data-volume, not its element's full level", async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      const { a, b, decideFileTurn, followHeldSound, soundStandInOf } = await twoHeldOnScreen();
+      const { syncRuntimeMedia } = await import("./media");
+      decideFileTurn(a, true);
+      Object.defineProperty(b, "paused", { configurable: true, get: () => false });
+      const clip = {
+        el: b,
+        start: 0,
+        mediaStart: 0,
+        duration: 10,
+        end: 10,
+        volume: 0.3,
+        playbackRate: 1,
+      };
+      syncRuntimeMedia({
+        clips: [clip],
+        timeSeconds: 2,
+        playing: true,
+        playbackRate: 1,
+        isWebAudioRouted: () => true,
+      });
+      followHeldSound(b);
+      expect([b.volume, soundStandInOf(b)?.volume]).toEqual([1, 0.3]);
+    });
+
+    // A browser throws on a rate below 1/16; a clip slowed past it is stepped by seeks, so its sound holds the floor.
+    it("keeps a slowed held clip's sound at the slowest rate a browser plays", async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      const { a, b, decideFileTurn, followHeldSound, soundStandInOf } = await twoHeldOnScreen();
+      const { syncRuntimeMedia } = await import("./media");
+      decideFileTurn(a, true);
+      Object.defineProperty(b, "paused", { configurable: true, get: () => false });
+      const clip = {
+        el: b,
+        start: 0,
+        mediaStart: 0,
+        duration: 10,
+        end: 10,
+        volume: null,
+        playbackRate: 0.01,
+      };
+      syncRuntimeMedia({ clips: [clip], timeSeconds: 2, playing: true, playbackRate: 1 });
+      followHeldSound(b);
+      expect(soundStandInOf(b)?.playbackRate).toBe(1 / 16);
+    });
+
+    // fails without the fix: a removed clip was never visited again, so its sound, which is in no document, played on.
+    it("ends a held clip's sound when the clip is taken off the page", async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+      const { a, b, soundStandInOf } = await twoHeldOnScreen();
+      const root = document.createElement("div");
+      Object.assign(root.dataset, { compositionId: "main", root: "true", duration: "10" });
+      for (const el of [a, b])
+        Object.assign(el.dataset, { start: "0", duration: "10", mediaStart: "0" });
+      document.body.append(root);
+      root.append(a, b);
+      window.__timelines = { main: createMockTimeline(10) };
+      const { initSandboxRuntimeModular } = await import("./init");
+      initSandboxRuntimeModular();
+      Object.defineProperty(b, "paused", { configurable: true, get: () => false });
+      window.__player!.seek(1);
+      const sound = soundStandInOf(b)!;
+
+      b.remove();
+      window.__player!.seek(2);
+
+      expect([soundStandInOf(b), sound.hasAttribute("src")]).toEqual([undefined, false]);
+      expect(pause.mock.contexts).toContain(sound);
+    });
+
+    it("gives a held clip with an authored mute no sound of its own", async () => {
+      const { a, b, decideFileTurn, followHeldSound, soundStandInOf } = await twoHeldOnScreen();
+      b.defaultMuted = true;
+      Object.defineProperty(b, "paused", { configurable: true, get: () => false });
+      for (const el of [a, b]) {
+        decideFileTurn(el, true);
+        followHeldSound(el);
+      }
+      expect(soundStandInOf(b)).toBeUndefined();
+    });
+
+    // fails without the fix: the runtime's media pass never asked for a held clip's sound.
+    it("the runtime's own pass gives the clip without a file turn its sound", async () => {
+      const { a, b, soundStandInOf } = await twoHeldOnScreen();
+      const root = document.createElement("div");
+      Object.assign(root.dataset, { compositionId: "main", root: "true", duration: "10" });
+      for (const el of [a, b])
+        Object.assign(el.dataset, { start: "0", duration: "10", mediaStart: "0" });
+      document.body.append(root);
+      root.append(a, b);
+      window.__timelines = { main: createMockTimeline(10) };
+      const { initSandboxRuntimeModular } = await import("./init");
+      initSandboxRuntimeModular();
+
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+      window.__player!.seek(1);
+      expect(soundStandInOf(b)).toBeUndefined();
+      // The runtime plays the clip as it would its file; jsdom keeps a src-less clip paused, so that read stands in.
+      Object.defineProperty(b, "paused", { configurable: true, get: () => false });
+
+      window.__player!.seek(2);
+
+      expect(b.hasAttribute("src")).toBe(false);
+      expect(soundStandInOf(b)?.tagName).toBe("AUDIO");
+    });
+
     // A scrub or a loop crosses clips whose copies are still being made: a clip that leaves the screen goes back on
     // hold, or each one shown once would keep its oversized file for good.
     it("holds a clip again once it leaves the screen, so clips crossing the playhead play their own file one at a time", async () => {

@@ -142,6 +142,9 @@ import {
   standInCaptureStill,
   showStillWhenDue,
   decideFileTurn,
+  followHeldSound,
+  endUnheardSounds,
+  playsHeldSound,
   heldReason,
   playsItsFileUntilCopy,
   describeVideoSources,
@@ -3587,6 +3590,7 @@ export function initSandboxRuntimeModular(): void {
       dataHiddenDisplayNodes.delete(node);
       if (nodeAffectsAudio(node)) hiddenAudioDirty = true;
     }
+    endUnheardSounds();
     for (const rawNode of visibilityNodes) {
       if (!isStylableElement(rawNode)) continue;
 
@@ -3665,6 +3669,7 @@ export function initSandboxRuntimeModular(): void {
       if (isMediaElement(rawNode)) {
         standInCaptureStill(rawNode, isVisibleNow);
         showStillWhenDue(rawNode, isVisibleNow);
+        followHeldSound(rawNode);
       }
       if (!isMediaElement(rawNode) && !isImageElement(rawNode)) decidedTimedClip = true;
       if (isVideoElement(rawNode) || isImageElement(rawNode)) {
@@ -6634,7 +6639,8 @@ export function initSandboxRuntimeModular(): void {
           clips: mediaClipsInWindow,
           waitingOn: bufferingFor[0],
           heldReason,
-          soundElsewhere: (el) => webAudio.ownsElement(el) || claimedByParent(el),
+          soundElsewhere: (el) =>
+            webAudio.ownsElement(el) || claimedByParent(el) || playsHeldSound(el),
         });
         noteTimingTick({
           nowMs,

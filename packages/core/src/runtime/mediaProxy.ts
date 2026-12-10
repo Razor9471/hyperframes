@@ -9,6 +9,7 @@ import {
   evictMediaSyncState,
   HOLD_CAP_MS,
   isActiveAtPlayhead,
+  mixAtPlayhead,
   sourceTimeAtPlayhead,
 } from "./media";
 import { findInjectedRenderFrame } from "./renderFrameSibling";
@@ -691,6 +692,70 @@ export function playsItsFileUntilCopy(el: HTMLMediaElement): boolean {
   return el === playingItsFile && copyStillComing(el);
 }
 
+const soundStandIns = new Map<HTMLMediaElement, HTMLAudioElement>();
+const SOUND_DRIFT_SECONDS = 0.25;
+
+export function soundStandInOf(el: HTMLMediaElement): HTMLAudioElement | undefined {
+  return soundStandIns.get(el);
+}
+
+export const playsHeldSound = (el: HTMLMediaElement): boolean =>
+  soundStandIns.get(el)?.paused === false;
+
+/** Held, on the page, not hidden (the export drops it), no authored mute, not on a capture page (never plays). */
+function needsSound(el: HTMLMediaElement): boolean {
+  return (
+    el.isConnected &&
+    el.closest("[data-hidden]") === null &&
+    el.tagName === "VIDEO" &&
+    !el.defaultMuted &&
+    heldForCopy.has(el) &&
+    !captureStills.has(el)
+  );
+}
+
+/** A held clip's sound, from its own file, follows the playhead: a clip with no src has no time or rate of its own. */
+export function followHeldSound(el: HTMLMediaElement): void {
+  const file = unproxiedSrc(el);
+  if (file === null || !needsSound(el)) return endHeldSound(el);
+  // Started only once the runtime plays the clip, so a held clip not yet due fetches nothing for its sound.
+  const sound = soundStandIns.get(el) ?? (el.paused ? undefined : startSound(el, file));
+  if (!sound) return;
+  const at = sourceTimeAtPlayhead(el);
+  if (at !== undefined && Math.abs(sound.currentTime - at) > SOUND_DRIFT_SECONDS)
+    sound.currentTime = mediaElementTime(at);
+  const mix = mixAtPlayhead(el);
+  sound.playbackRate = mix?.rate ?? 1;
+  sound.volume = mix?.level ?? el.volume;
+  sound.muted = el.muted;
+  if (el.paused) sound.pause();
+  else if (sound.paused)
+    void sound.play()?.catch((err: unknown) => swallow("runtime.mediaProxy.sound", err));
+}
+
+function startSound(el: HTMLMediaElement, file: string): HTMLAudioElement {
+  const sound = new Audio(file);
+  // Bounds what a multi-GB original buffers once its sound is paused.
+  sound.preload = "metadata";
+  sound.currentTime = mediaElementTime(sourceTimeAtPlayhead(el) ?? el.currentTime);
+  soundStandIns.set(el, sound);
+  return sound;
+}
+
+function endHeldSound(el: HTMLMediaElement): void {
+  const sound = soundStandIns.get(el);
+  if (!sound) return;
+  soundStandIns.delete(el);
+  sound.pause();
+  sound.removeAttribute("src");
+  sound.load();
+}
+
+/** Once per pass: the pass skips removed and hidden clips, and a sound in no document is stopped by nothing else. */
+export function endUnheardSounds(): void {
+  for (const el of soundStandIns.keys()) if (!needsSound(el)) endHeldSound(el);
+}
+
 /** Each media tick re-decides a clip whose copy is still being made: the one on screen plays its own file, and every
  * other, one that played its file and left the screen included, is held, so at most one oversized file decodes. */
 export function decideFileTurn(el: HTMLMediaElement, onScreen: boolean): void {
@@ -708,6 +773,7 @@ export function decideFileTurn(el: HTMLMediaElement, onScreen: boolean): void {
   if (src === null || !decodesItsFile(el, src)) return;
   playingItsFile = el;
   heldForCopy.delete(el);
+  endHeldSound(el);
   recordOpenedAtInPoint(el, before?.authored ?? src, src, before?.holdsWhenIdle);
   el.setAttribute("src", src);
 }
@@ -717,6 +783,7 @@ function endCopyHold(el: HTMLMediaElement, giveBack: string | null): void {
   if (!heldForCopy.has(el)) return;
   const before = heldForCopy.get(el);
   heldForCopy.delete(el);
+  endHeldSound(el);
   if (giveBack === null || el.getAttribute("src") !== null) return;
   const src = before ? before.written : giveBack;
   recordOpenedAtInPoint(el, before?.authored ?? giveBack, src, before?.holdsWhenIdle);
