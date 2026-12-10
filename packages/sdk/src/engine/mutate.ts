@@ -64,8 +64,12 @@ import {
 import { upsertCssRule } from "./cssWriter.js";
 import { mintHfId, EXCLUDED_TAGS, isNonContentElement } from "@hyperframes/core/hf-ids";
 import { EDIT_BASE_X_ATTR, EDIT_BASE_Y_ATTR } from "@hyperframes/core/runtime/position-edits";
-import { applySplit, planSplit, type SplitPlan } from "@hyperframes/core/clip-split";
-import { readClipTiming, writeClipTiming } from "@hyperframes/core/composition-contract";
+import { applySplit, nextUniqueId, planSplit, type SplitPlan } from "@hyperframes/core/clip-split";
+import {
+  readClipTiming,
+  SPLIT_BOUNDARY_EPSILON_S,
+  writeClipTiming,
+} from "@hyperframes/core/composition-contract";
 import {
   extractGsapLabels,
   locateTween,
@@ -419,7 +423,7 @@ function partnerDuration(
   return (edit.start ?? grabbedStart) + edit.duration - partnerStart;
 }
 
-/** The ops that add, remove, split or reorder elements; undefined for any other op. */
+/** The ops that add, remove, split, freeze or reorder elements; undefined for any other op. */
 function applyElementOp(
   parsed: ParsedDocument,
   op: EditOp,
@@ -432,6 +436,8 @@ function applyElementOp(
       return handleAddElement(parsed, op.parent, op.index, op.html);
     case "splitElement":
       return handleSplitElement(parsed, op.target, op.at);
+    case "freezeFrame":
+      return handleFreezeFrame(parsed, op);
     case "reorderElements":
       return handleReorderElements(parsed, op.entries);
   }
@@ -1047,6 +1053,80 @@ function handleSplitElement(parsed: ParsedDocument, id: HfId, at: number): Mutat
     });
   }
   return { ...result, meta: { newId: copyId } };
+}
+
+/** Why a moment can't be frozen, or null when it can. */
+function freezeRefusal(document: Document, id: HfId, at: number, hold: number): string | null {
+  const plan = planElementSplit(document, id, at);
+  if (typeof plan === "string") return plan;
+  return hold > 0 ? null : "The hold must be longer than 0 s.";
+}
+
+const trackOf = (el: Element) => Number(el.getAttribute("data-track-index") ?? 0);
+
+/** Moves every clip on `track` that starts at or after `from` right by `by` seconds. */
+function shiftTrack(
+  parsed: ParsedDocument,
+  track: number,
+  from: number,
+  by: number,
+): MutationResult {
+  let result = EMPTY;
+  for (const el of parsed.document.querySelectorAll("[data-start]")) {
+    const { start } = readClipTiming(el);
+    const id = scopedIdForElement(el);
+    if (!id || start === null || trackOf(el) !== track || start < from - SPLIT_BOUNDARY_EPSILON_S)
+      continue;
+    result = concatResults(result, handleSetTiming(parsed, [id], { start: start + by }));
+  }
+  return result;
+}
+
+function stillOf(document: Document, video: Element, op: Extract<EditOp, { type: "freezeFrame" }>) {
+  const img = document.createElement("img");
+  img.setAttribute("id", nextUniqueId(document, `${video.getAttribute("id") || "clip"}-freeze`));
+  for (const name of ["class", "style", "data-color-grading", "data-color-group"]) {
+    const value = video.getAttribute(name);
+    if (value !== null) img.setAttribute(name, value);
+  }
+  img.classList.add("clip");
+  img.setAttribute("src", op.imageSrc);
+  img.setAttribute("alt", "");
+  img.setAttribute("data-timeline-label", "Freeze");
+  writeClipTiming(img, { start: op.at, duration: op.hold, trackIndex: trackOf(video) });
+  return img;
+}
+
+/** The composition's duration, grown to cover its last clip. */
+function growRootToFit(parsed: ParsedDocument): MutationResult {
+  const root = findRoot(parsed.document);
+  const ends = Array.from(parsed.document.querySelectorAll("[data-start]"), (el) => {
+    const { start, duration } = readClipTiming(el);
+    return el === root || start === null || duration === null ? 0 : start + duration;
+  });
+  const end = Math.round(Math.max(0, ...ends) * 1000) / 1000;
+  const current = Number(root?.getAttribute("data-duration") ?? 0);
+  return end > current ? handleSetCompositionMetadata(parsed, { duration: end }) : EMPTY;
+}
+
+/**
+ * Splits the clip at `at`, pushes the rest of its track right by `hold`, and puts a still of that moment
+ * (`imageSrc`, which the host captures) in the gap: Studio's freeze frame, as one undoable edit.
+ */
+function handleFreezeFrame(
+  parsed: ParsedDocument,
+  op: Extract<EditOp, { type: "freezeFrame" }>,
+): MutationResult {
+  if (freezeRefusal(parsed.document, op.target, op.at, op.hold)) return EMPTY;
+  const video = resolveEditable(parsed.document, op.target)!;
+  let result = handleSplitElement(parsed, op.target, op.at);
+  result = concatResults(result, shiftTrack(parsed, trackOf(video), op.at, op.hold));
+  const parent = video.parentElement!;
+  const index = Array.from(parent.children).indexOf(video) + 1;
+  const still = stillOf(parsed.document, video, op);
+  const added = handleAddElement(parsed, scopedIdForElement(parent), index, still.outerHTML);
+  result = concatResults(concatResults(result, added), growRootToFit(parsed));
+  return { ...result, meta: added.meta };
 }
 
 function handleReorderElements(
@@ -1997,6 +2077,10 @@ export function validateOp(
           ? planLinkedTiming(parsed, ids, op).refusal
           : null;
       return refusal ? canErr("E_LINKED_PARTNER_CROSSED", refusal) : CAN_OK;
+    }
+    case "freezeFrame": {
+      const refusal = freezeRefusal(parsed.document, op.target, op.at, op.hold);
+      return refusal ? canErr("E_INVALID_ARGS", refusal) : CAN_OK;
     }
     case "splitElement": {
       const plan = planElementSplit(parsed.document, op.target, op.at);
