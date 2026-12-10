@@ -61,6 +61,7 @@ import {
   patchRemove,
 } from "./patches.js";
 import { upsertCssRule } from "./cssWriter.js";
+import { scriptWithoutTransition, scriptWithTransition, seamBetween } from "./transitions.js";
 import { mintHfId, EXCLUDED_TAGS, isNonContentElement } from "@hyperframes/core/hf-ids";
 import { EDIT_BASE_X_ATTR, EDIT_BASE_Y_ATTR } from "@hyperframes/core/runtime/position-edits";
 import { readClipTiming, writeClipTiming } from "@hyperframes/core/composition-contract";
@@ -281,13 +282,18 @@ function applyGsapWithKeyframesOp(parsed: ParsedDocument, op: EditOp): MutationR
   }
 }
 
+const GSAP_OP_FAMILIES = [
+  applyGsapKeyframeOp,
+  applyArcPathOp,
+  applyGsapWithKeyframesOp,
+  applyTransitionOp,
+];
+
 function applyGsapOp(parsed: ParsedDocument, op: EditOp): MutationResult | undefined {
-  const kf = applyGsapKeyframeOp(parsed, op);
-  if (kf !== undefined) return kf;
-  const arc = applyArcPathOp(parsed, op);
-  if (arc !== undefined) return arc;
-  const wkf = applyGsapWithKeyframesOp(parsed, op);
-  if (wkf !== undefined) return wkf;
+  for (const applyFamily of GSAP_OP_FAMILIES) {
+    const result = applyFamily(parsed, op);
+    if (result !== undefined) return result;
+  }
   switch (op.type) {
     case "addGsapTween":
       return handleAddGsapTween(parsed, op.target, op.tween);
@@ -1739,6 +1745,58 @@ function handleRemoveGsapKeyframeByPercentage(
   return writeScript(slot, script, newScript);
 }
 
+function applyTransitionOp(parsed: ParsedDocument, op: EditOp): MutationResult | undefined {
+  if (op.type === "setTransition") return handleSetTransition(parsed, op);
+  if (op.type === "removeTransition")
+    return changeGsapScript(scriptOfElement(parsed, op.from), (script) =>
+      scriptWithoutTransition(script, op.from, op.to),
+    );
+  return undefined;
+}
+
+function changeGsapScript(
+  slot: GsapScriptSlot,
+  change: (script: string) => string,
+): MutationResult {
+  const script = slot.text;
+  if (!script) return EMPTY;
+  const next = change(script);
+  if (next === script) return EMPTY;
+  return writeScript(slot, script, next);
+}
+
+function transitionClips(document: Document, from: HfId, to: HfId) {
+  const outgoing = resolveEditable(document, from);
+  const incoming = resolveEditable(document, to);
+  if (!outgoing || !incoming) return `Clip not found: "${outgoing ? to : from}".`;
+  return { outgoing, incoming };
+}
+
+function transitionEnds(document: Document, from: HfId, to: HfId) {
+  const clips = transitionClips(document, from, to);
+  if (typeof clips === "string") return clips;
+  const seam = seamBetween(clips.outgoing, clips.incoming);
+  return typeof seam === "string" ? seam : { ...clips, seam };
+}
+
+function handleSetTransition(
+  parsed: ParsedDocument,
+  op: Extract<EditOp, { type: "setTransition" }>,
+): MutationResult {
+  const ends = transitionEnds(parsed.document, op.from, op.to);
+  if (typeof ends === "string") return EMPTY;
+  const bare = (id: HfId) => id.split("/").at(-1) ?? id;
+  const clips = {
+    from: bare(op.from),
+    to: bare(op.to),
+    fromSelector: gsapTargetSelector(parsed.document, bare(op.from)),
+    toSelector: gsapTargetSelector(parsed.document, bare(op.to)),
+  };
+  return changeGsapScript(scriptOfElement(parsed, op.from), (script) =>
+    scriptWithTransition(script, clips, op.preset, ends.seam),
+  );
+}
+
 function handleAddLabel(parsed: ParsedDocument, name: string, position: number): MutationResult {
   const slot = topLevelScript(parsed);
   const script = slot.text;
@@ -1874,6 +1932,17 @@ export function validateOp(
           ? planLinkedTiming(parsed, ids, op).refusal
           : null;
       return refusal ? canErr("E_LINKED_PARTNER_CROSSED", refusal) : CAN_OK;
+    }
+    case "setTransition":
+    case "removeTransition": {
+      const noScript = gsapScriptMissing(scriptOfElement(parsed, op.from));
+      if (noScript) return noScript;
+      // A removal needs no live seam: a later setTiming may have pulled the clips apart.
+      const ends =
+        op.type === "setTransition"
+          ? transitionEnds(parsed.document, op.from, op.to)
+          : transitionClips(parsed.document, op.from, op.to);
+      return typeof ends === "string" ? canErr("E_INVALID_ARGS", ends) : CAN_OK;
     }
     case "addElement": {
       if (op.parent !== null && resolveScoped(parsed.document, op.parent) === null)
